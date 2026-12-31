@@ -1,0 +1,202 @@
+name: Trinote
+options:
+  bundleIdPrefix: com.justinmeijer.nl
+  developmentLanguage: en
+  knownRegions:
+    - en
+    - nl
+    - fr
+    - de
+    - bg
+    - hr
+    - cs
+    - da
+    - et
+    - fi
+    - el
+    - hu
+    - ga
+    - it
+    - lv
+    - lt
+    - mt
+    - pl
+    - pt-PT
+    - ro
+    - sk
+    - sl
+    - es
+    - sv
+    - zh-Hans
+    - zh-Hant
+  deploymentTarget:
+    iOS: "26.0"
+    macOS: "26.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    INFOPLIST_FILE: Trinote/Resources/Info.plist
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    DEVELOPMENT_TEAM: D943XJSFUK
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_STRICT_CONCURRENCY: complete
+    VERSIONING_SYSTEM: apple-generic
+    # Source of truth for XcodeGen. Identity Version/Build is applied on the next
+    # build (Scripts/sync_project_yml_version.sh writes the values back here).
+    MARKETING_VERSION: "1.7"
+    CURRENT_PROJECT_VERSION: "167"
+
+packages:
+  Highlightr:
+    url: https://github.com/raspu/Highlightr
+    from: "2.2.0"
+
+targets:
+  Trinote:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Trinote
+        excludes:
+          - "**/*.xcassets/*/Contents.json"
+          # npm deps are build-only; bundling them duplicates filenames (package.json, README.md, …) and breaks Copy Bundle Resources.
+          - "**/Resources/editor-vendor/node_modules/**"
+          # Build-time npm project only; runtime uses canvas-editor.html + canvas-editor-assets. Bundling the folder duplicates package.json (and node_modules filenames) vs editor-vendor.
+          - "**/Resources/canvas-editor-build/**"
+          # Same rationale as canvas-editor-build: the univer-editor-build/ npm project
+          # produces univer-editor-assets/, which is the runtime artifact bundled below.
+          - "**/Resources/univer-editor-build/**"
+          # Directories below are added as folder references so HTML files can use relative paths
+          # (e.g. vendor/leaflet.js, canvas-editor-assets/excalidraw-bundle.js).
+          - "**/Resources/vendor/**"
+          - "**/Resources/canvas-editor-assets/**"
+          - "**/Resources/univer-editor-assets/**"
+          # Build-time source for Boxicons catalog generator only.
+          - "**/Resources/BoxiconsVendor/**"
+          - "**/*.entitlements"
+      - path: TrinoteShared
+      # Folder references: preserve directory structure in the bundle for HTML relative paths.
+      - path: Trinote/Resources/vendor
+        type: folder
+        buildPhase: resources
+      - path: Trinote/Resources/canvas-editor-assets
+        type: folder
+        buildPhase: resources
+      - path: Trinote/Resources/univer-editor-assets
+        type: folder
+        buildPhase: resources
+    resources:
+      - path: Trinote/Resources/Localizable.xcstrings
+      - path: Trinote/Resources/Editor.xcstrings
+      - path: Trinote/Resources/InfoPlist.xcstrings
+      - path: Trinote/Resources/Assets.xcassets
+      - path: Trinote/Resources/editor-icons
+      - path: Trinote/Resources/Fonts
+      # Bundle only vendored scripts at repo root — not node_modules (duplicate filenames break the build).
+      - path: Trinote/Resources/editor-vendor
+        excludes:
+          - "node_modules"
+    dependencies:
+      - package: Highlightr
+      - target: TrinoteShare
+        embed: true
+        codeSign: true
+    preBuildScripts:
+      - name: Apply Identity Version
+        script: |
+          bash "${SRCROOT}/Scripts/sync_project_yml_version.sh"
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.justinmeijer.nl.liquid-notes
+        # The app is "Triquid Notes.app" everywhere: the Mac shows the file name in Finder and Applications.
+        # The Swift module keeps the target's name, so the code still says `@testable import Trinote`.
+        PRODUCT_NAME: Triquid Notes
+        PRODUCT_MODULE_NAME: Trinote
+        # A Mac Catalyst app, scaled to match iPad: the iPad look, but a real Mac app with the menu
+        # bar, several windows and Intel Macs, which the iPad app on Apple silicon could not offer.
+        SUPPORTS_MACCATALYST: YES
+        # One bundle ID on iPhone, iPad and Mac: one App Store record, universal purchase.
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        # Mac Catalyst scaled to match iPad: the same Liquid Glass controls as on iPad; "Optimized
+        # for Mac" swapped them for Mac pop-up menus and bezel buttons.
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Trinote/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        CODE_SIGN_ENTITLEMENTS: Trinote/Trinote.entitlements
+        # The Mac App Store requires the App Sandbox; the Mac entitlements add it.
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": Trinote/Trinote-macOS.entitlements
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+    scheme:
+      testTargets:
+        - TrinoteTests
+      # Local test purchases of Triquid Notes Pro (Xcode's StoreKit testing; no App Store Connect needed).
+      storeKitConfiguration: StoreKit/TriquidNotes.storekit
+
+  TrinoteShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: TrinoteShare
+        excludes:
+          - "**/*.entitlements"
+          - "Info.plist"
+      - path: TrinoteShared
+    preBuildScripts:
+      - name: Apply Identity Version
+        script: |
+          bash "${SRCROOT}/Scripts/sync_project_yml_version.sh"
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.justinmeijer.nl.liquid-notes.fileshare
+        # A Mac Catalyst app, scaled to match iPad: the iPad look, but a real Mac app with the menu
+        # bar, several windows and Intel Macs, which the iPad app on Apple silicon could not offer.
+        SUPPORTS_MACCATALYST: YES
+        # One bundle ID on iPhone, iPad and Mac: one App Store record, universal purchase.
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_NAME: TrinoteShare
+        INFOPLIST_FILE: TrinoteShare/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        CODE_SIGN_ENTITLEMENTS: TrinoteShare/TrinoteShare.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": TrinoteShare/TrinoteShare-macOS.entitlements
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+  TrinoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: TrinoteTests
+        excludes:
+          - Fixtures/**
+      - path: TrinoteTests/Fixtures
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: Trinote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.justinmeijer.nl.liquid-notes.tests
+        GENERATE_INFOPLIST_FILE: true
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Triquid Notes.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Triquid Notes"
+        BUNDLE_LOADER: "$(TEST_HOST)"

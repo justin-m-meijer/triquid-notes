@@ -1,0 +1,778 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<script src="vendor/katex/katex.min.js"></script>
+<!--
+  Trilium 0.108 handwriting notes: a `code` note of `application/vnd.triliumnotes.handwriting+json`.
+  The format (version 2) is Trilium's `apps/client/src/widgets/type_widgets/handwriting/ink_document.ts`
+  and `packages/commons/src/lib/handwriting.ts`. This page shows a note and, when editable, adds and
+  erases strokes with Apple Pencil (or a finger, when asked). Everything else in the note (images,
+  text boxes, note boxes, PDF pages, objects and fields it does not know) is written back exactly as
+  it was read: saving keeps each untouched object's JSON and only drops erased strokes and appends
+  new ones.
+-->
+<style>
+:root {
+  --bg: #ffffff; --text: #1c1c1e; --desk: rgba(0,0,0,0.06); --edge: rgba(0,0,0,0.18);
+  --bar-bg: rgba(250,250,250,0.92); --bar-border: rgba(0,0,0,0.12); --accent: #0a84ff;
+}
+:root.dark {
+  --bg: #1c1c1e; --text: #e6e6e6; --desk: rgba(255,255,255,0.06); --edge: rgba(255,255,255,0.18);
+  --bar-bg: rgba(44,44,46,0.92); --bar-border: rgba(255,255,255,0.14);
+}
+html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+  font-family: -apple-system, system-ui, sans-serif; -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none; overflow: hidden; }
+#scroller { position: absolute; inset: 0; overflow: auto; -webkit-overflow-scrolling: touch; background: var(--desk); }
+#scroller.drawing-with-finger { touch-action: none; }
+#stage { position: relative; margin: 0 auto; }
+#surface { display: block; }
+/* Text boxes lie over the ink as HTML: WebKit misplaces formulas inside a scaled foreignObject. */
+#overlay { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
+#overlay .textbox { position: absolute; }
+body.editing #scroller { padding-top: 56px; box-sizing: border-box; }
+#surface .sheet { fill: var(--bg); stroke: var(--edge); }
+.textbox { font-size: 16px; line-height: 1.4; color: var(--text); padding: 4px 8px; box-sizing: border-box;
+  overflow-wrap: break-word; }
+.textbox p { margin: 0 0 0.4em; }
+.notebox { fill: none; stroke: var(--edge); stroke-dasharray: 6 4; }
+.notebox-label, .pdf-label { fill: var(--text); opacity: 0.45; font-size: 14px; }
+#bar { position: fixed; left: 50%; top: 10px; transform: translateX(-50%); display: flex; gap: 2px;
+  align-items: center; padding: 4px 6px; border-radius: 14px; background: var(--bar-bg);
+  border: 1px solid var(--bar-border); box-shadow: 0 4px 16px rgba(0,0,0,0.12);
+  -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); z-index: 10; max-width: calc(100vw - 20px);
+  overflow-x: auto; scrollbar-width: none; }
+#bar::-webkit-scrollbar { display: none; }
+#bar[hidden] { display: none; }
+#bar button { appearance: none; border: 0; background: transparent; color: var(--text); width: 36px; height: 36px;
+  border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; padding: 0; }
+#bar button.on { background: rgba(10,132,255,0.16); color: var(--accent); }
+#bar button:disabled { opacity: 0.3; }
+#bar svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#bar .sep { width: 1px; height: 22px; background: var(--bar-border); margin: 0 4px; flex: 0 0 auto; }
+#bar .swatch { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; box-sizing: border-box; }
+#bar button.on .swatch { border-color: var(--accent); }
+#bar .size-dot { background: currentColor; border-radius: 50%; }
+#notice { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 8px 14px; border-radius: 10px;
+  background: var(--bar-bg); border: 1px solid var(--bar-border); font-size: 14px; z-index: 10; display: none; text-align: center; max-width: 80vw; }
+</style>
+</head>
+<body>
+<div id="scroller"><div id="stage"><svg id="surface" xmlns="http://www.w3.org/2000/svg"></svg><div id="overlay"></div></div></div>
+<div id="bar" hidden></div>
+<div id="notice"></div>
+<script>
+'use strict';
+(function () {
+  // --- Format constants (Trilium packages/commons/src/lib/handwriting.ts) ---
+  const FORMAT_VERSION = 2;
+  const PAGE_WIDTH = 794, PAGE_HEIGHT = 1123, PAGE_GAP = 24;
+  const POSITION_SCALE = 10, PRESSURE_SCALE = 255, MAX_STROKE_SIZE = 60;
+  const DEFAULT_SENSITIVITY = 60, HIGHLIGHTER_ALPHA = 0.35, HIGHLIGHTER_WIDTH_FACTOR = 5;
+  const AUTO = 'auto';
+  const IMAGE_URL = /^api\/attachments\/([a-zA-Z0-9_]+)\/image\/[^/?#]*$/;
+  const PDF_URL = /^api\/attachments\/[a-zA-Z0-9_]+\/open$/;
+  // Paper (ink_paper.ts): ruled 32 apart below an 80 pt header, above a 60 pt footer; grid 32; dots 42 across.
+  const RULED_STEP = 32, RULED_HEADER = 80 * 96 / 72, RULED_FOOTER = 60 * 96 / 72;
+  const GRID_STEP = 32, DOT_STEP = PAGE_WIDTH / 42;
+  const INFINITE_MARGIN = 600;
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const surface = document.getElementById('surface');
+  const stage = document.getElementById('stage');
+  const overlay = document.getElementById('overlay');
+  const scroller = document.getElementById('scroller');
+  const bar = document.getElementById('bar');
+  const notice = document.getElementById('notice');
+
+  const state = {
+    loaded: false, readOnly: true, dark: false,
+    raw: null,            // the parsed document's top-level fields, in their order
+    objects: [],          // { json: object, kind: 'stroke'|'image'|'text'|'note'|'other', id, group }
+    removed: new Set(),   // ids of strokes erased (a cut highlighter's pieces share `g`)
+    added: [],            // new stroke objects, in drawing order
+    undo: [], redo: [],
+    tool: 'pen', color: AUTO, size: 3, fingerDraws: false,
+    scale: 1, world: { minX: 0, minY: 0, maxX: PAGE_WIDTH, maxY: PAGE_HEIGHT },
+    labels: {},
+    changed: false,
+  };
+
+  function post(name, body) {
+    try { window.webkit.messageHandlers[name].postMessage(body === undefined ? '' : body); } catch (e) {}
+  }
+  function label(key, fallback) { return state.labels[key] || fallback; }
+
+  // --- Points (encodePoints / decodePoints) ---
+  function decodePoints(p) {
+    const out = []; let x = 0, y = 0, q = 0;
+    if (!Array.isArray(p)) return null;
+    for (let i = 0; i + 2 < p.length; i += 3) {
+      if (![p[i], p[i + 1], p[i + 2]].every(Number.isFinite)) return null;
+      x += p[i]; y += p[i + 1]; q += p[i + 2];
+      out.push(x / POSITION_SCALE, y / POSITION_SCALE, q / PRESSURE_SCALE);
+    }
+    return out;
+  }
+  function encodePoints(points) {
+    const enc = []; let px = 0, py = 0, pq = 0;
+    for (let i = 0; i + 2 < points.length; i += 3) {
+      const x = Math.round(points[i] * POSITION_SCALE), y = Math.round(points[i + 1] * POSITION_SCALE);
+      const q = Math.round(Math.min(1, Math.max(0, points[i + 2])) * PRESSURE_SCALE);
+      enc.push(x - px, y - py, q - pq); px = x; py = y; pq = q;
+    }
+    return enc;
+  }
+
+  // --- Colors (adaptInkColor) ---
+  function parseHex(c) {
+    const m = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(String(c || '').trim());
+    if (!m) return null;
+    const h = m[1].length === 3 ? m[1].split('').map(d => d + d).join('') : m[1];
+    return [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16));
+  }
+  function inkColor(color) {
+    if (!color || color === AUTO) return getComputedStyle(document.documentElement).getPropertyValue('--text').trim() || (state.dark ? '#e6e6e6' : '#1c1c1e');
+    const rgb = parseHex(color);
+    if (!rgb) return color;
+    const l = (Math.max(...rgb) + Math.min(...rgb)) / 2 / 255;
+    const hidden = state.dark ? l < 0.5 : l >= 0.9;
+    if (!hidden) return color;
+    const shift = 255 - Math.max(...rgb) - Math.min(...rgb);
+    return '#' + rgb.map(v => (v + shift).toString(16).padStart(2, '0')).join('');
+  }
+
+  // --- Stroke outline: a perfect-freehand-like shape, radius size·(½ − thinning·(½ − pressure)) ---
+  function smooth(points) {
+    // One pass of streamlining, the last point kept where it is.
+    if (points.length <= 6) return points.slice();
+    const out = [points[0], points[1], points[2]];
+    let px = points[0], py = points[1];
+    for (let i = 3; i + 2 < points.length; i += 3) {
+      const last = i + 5 >= points.length;
+      const x = last ? points[i] : px + (points[i] - px) * 0.7, y = last ? points[i + 1] : py + (points[i + 1] - py) * 0.7;
+      if (x === px && y === py) continue;
+      out.push(x, y, points[i + 2]); px = x; py = y;
+    }
+    return out;
+  }
+  function simulatedPressures(points, size) {
+    const out = []; let p = 0.5;
+    for (let i = 0; i + 2 < points.length; i += 3) {
+      if (i >= 3) {
+        const d = Math.hypot(points[i] - points[i - 3], points[i + 1] - points[i - 2]);
+        const speed = Math.min(1, d / size);
+        p = Math.min(1, p + ((1 - speed) - p) * (speed * 0.275));
+      }
+      out.push(p);
+    }
+    return out;
+  }
+  function outline(stroke, digits) {
+    const pts = smooth(stroke.points);
+    const n = pts.length / 3;
+    if (n === 0) return '';
+    const thinning = stroke.tool === 'highlighter' ? 0 : (stroke.k ?? DEFAULT_SENSITIVITY) / 100;
+    const pressures = stroke.simulate ? simulatedPressures(pts, stroke.size) : null;
+    const radius = (i) => {
+      const p = pressures ? pressures[i] : pts[i * 3 + 2];
+      return Math.max(0.25, stroke.size * (0.5 - thinning * (0.5 - p)));
+    };
+    if (n === 1) {
+      const r = radius(0), x = pts[0], y = pts[1];
+      return `M${x - r},${y}a${r},${r} 0 1,0 ${2 * r},0a${r},${r} 0 1,0 ${-2 * r},0Z`;
+    }
+    const left = [], right = [];
+    for (let i = 0; i < n; i++) {
+      const x = pts[i * 3], y = pts[i * 3 + 1];
+      const a = i > 0 ? i - 1 : i, b = i < n - 1 ? i + 1 : i;
+      let dx = pts[b * 3] - pts[a * 3], dy = pts[b * 3 + 1] - pts[a * 3 + 1];
+      const len = Math.hypot(dx, dy) || 1; dx /= len; dy /= len;
+      const r = radius(i);
+      left.push([x - dy * r, y + dx * r]); right.push([x + dy * r, y - dx * r]);
+    }
+    const r0 = radius(0), r1 = radius(n - 1);
+    const places = digits ?? 2;
+    const fmt = (p) => `${+p[0].toFixed(places)},${+p[1].toFixed(places)}`;
+    let d = `M${fmt(left[0])}`;
+    for (let i = 1; i < n; i++) {
+      const mid = [(left[i - 1][0] + left[i][0]) / 2, (left[i - 1][1] + left[i][1]) / 2];
+      d += `Q${fmt(left[i - 1])} ${fmt(mid)}`;
+    }
+    d += `L${fmt(left[n - 1])}A${+r1.toFixed(places)},${+r1.toFixed(places)} 0 0,1 ${fmt(right[n - 1])}`;
+    for (let i = n - 2; i >= 0; i--) {
+      const mid = [(right[i + 1][0] + right[i][0]) / 2, (right[i + 1][1] + right[i][1]) / 2];
+      d += `Q${fmt(right[i + 1])} ${fmt(mid)}`;
+    }
+    d += `L${fmt(right[0])}A${+r0.toFixed(places)},${+r0.toFixed(places)} 0 0,1 ${fmt(left[0])}Z`;
+    return d;
+  }
+  function strokeFromJSON(o) {
+    const points = decodePoints(o.p);
+    if (!points || !Number.isFinite(o.w) || o.w <= 0) return null;
+    return { tool: o.t === 'h' ? 'highlighter' : 'pen', color: typeof o.c === 'string' ? o.c : AUTO,
+      size: Math.min(MAX_STROKE_SIZE, o.w), simulate: o.s === 1, k: Number.isFinite(o.k) ? o.k : undefined, points };
+  }
+  function boundsOf(points, size) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i + 2 < points.length; i += 3) {
+      minX = Math.min(minX, points[i]); maxX = Math.max(maxX, points[i]);
+      minY = Math.min(minY, points[i + 1]); maxY = Math.max(maxY, points[i + 1]);
+    }
+    const r = size / 2;
+    return { minX: minX - r, minY: minY - r, maxX: maxX + r, maxY: maxY + r };
+  }
+
+  // --- Sanitizing the HTML of a text box (it comes from the user's own note, but no script runs here) ---
+  function sanitize(html) {
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    doc.querySelectorAll('script,iframe,object,embed,link,meta,style,form').forEach(el => el.remove());
+    doc.querySelectorAll('*').forEach(el => {
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (name.startsWith('on') || ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(attr.value))) {
+          el.removeAttribute(attr.name);
+        }
+      }
+      if (el.tagName === 'IMG') {
+        const m = /^api\/(attachments|images)\/([a-zA-Z0-9_-]+)/.exec(el.getAttribute('src') || '');
+        if (m) el.setAttribute('src', `trinote-img://${m[1]}/${m[2]}`);
+      }
+    });
+    return doc.body.innerHTML;
+  }
+
+  /** Trilium writes formulas as `<span class="math-tex">\\(…\\)</span>` (display: `\\[…\\]`). */
+  function renderMath(root) {
+    if (typeof window.katex === 'undefined') return;
+    root.querySelectorAll('.math-tex').forEach((span) => {
+      const raw = (span.textContent || '').trim();
+      const display = raw.startsWith('\\[');
+      const tex = raw.replace(/^\\[\(\[]/, '').replace(/\\[\)\]]$/, '');
+      try { span.innerHTML = window.katex.renderToString(tex, { displayMode: display, throwOnError: false }); } catch (e) {}
+    });
+  }
+
+  // --- Layout ---
+  function sheets() { return Array.isArray(state.sheetSpecs) ? state.sheetSpecs : []; }
+  function pageTop(index) {
+    const specs = sheets(); let top = 0;
+    for (let i = 0; i < index; i++) top += (specs[i] ? specs[i].height : PAGE_HEIGHT) + PAGE_GAP;
+    return top;
+  }
+  function sheetAt(index) {
+    const spec = sheets()[index] || { width: PAGE_WIDTH, height: PAGE_HEIGHT };
+    return { x: (PAGE_WIDTH - spec.width) / 2, y: pageTop(index), width: spec.width, height: spec.height, source: spec.source };
+  }
+  function pageIndexAt(y) {
+    let i = 0;
+    while (i < 10000 && y >= pageTop(i + 1)) i++;
+    return i;
+  }
+  function contentBounds() {
+    let b = null;
+    const grow = (o) => {
+      if (!o) return;
+      b = b ? { minX: Math.min(b.minX, o.minX), minY: Math.min(b.minY, o.minY), maxX: Math.max(b.maxX, o.maxX), maxY: Math.max(b.maxY, o.maxY) } : { ...o };
+    };
+    for (const entry of liveObjects()) grow(entry.bounds);
+    return b;
+  }
+  function computeWorld() {
+    const b = contentBounds();
+    if (state.layout === 'pages') {
+      const lastUsed = b && b.maxY >= 0 ? pageIndexAt(b.maxY) : -1;
+      const pageCount = Math.max(lastUsed + 2, sheets().length, 1);
+      state.pageCount = pageCount;
+      let minX = 0, maxX = PAGE_WIDTH;
+      for (let i = 0; i < pageCount; i++) { const s = sheetAt(i); minX = Math.min(minX, s.x); maxX = Math.max(maxX, s.x + s.width); }
+      const last = sheetAt(pageCount - 1);
+      state.world = { minX: minX - PAGE_GAP, minY: -PAGE_GAP, maxX: maxX + PAGE_GAP, maxY: last.y + last.height + PAGE_GAP };
+    } else {
+      const c = b || { minX: 0, minY: 0, maxX: PAGE_WIDTH, maxY: PAGE_HEIGHT };
+      state.world = { minX: c.minX - INFINITE_MARGIN, minY: c.minY - INFINITE_MARGIN, maxX: c.maxX + INFINITE_MARGIN, maxY: c.maxY + INFINITE_MARGIN };
+    }
+  }
+
+  function liveObjects() {
+    const out = [];
+    for (const entry of state.objects) {
+      if (entry.kind === 'stroke' && (state.removed.has(entry.id) || (entry.group && state.removed.has(entry.group)))) continue;
+      out.push(entry);
+    }
+    for (const entry of state.added) out.push(entry);
+    return out;
+  }
+
+  // --- Drawing ---
+  function el(name, attrs) {
+    const e = document.createElementNS(SVG_NS, name);
+    if (attrs) for (const k in attrs) e.setAttribute(k, attrs[k]);
+    return e;
+  }
+  function paperDefs(defs) {
+    const line = state.dark ? 'rgba(230,230,230,0.16)' : 'rgba(28,28,30,0.16)';
+    const ruled = el('pattern', { id: 'paper-ruled', width: PAGE_WIDTH, height: RULED_STEP, patternUnits: 'userSpaceOnUse' });
+    ruled.appendChild(el('line', { x1: 0, y1: RULED_STEP - 0.5, x2: PAGE_WIDTH, y2: RULED_STEP - 0.5, stroke: line, 'stroke-width': 1 }));
+    const grid = el('pattern', { id: 'paper-grid', width: GRID_STEP, height: GRID_STEP, patternUnits: 'userSpaceOnUse' });
+    grid.appendChild(el('path', { d: `M${GRID_STEP} 0V${GRID_STEP}H0`, fill: 'none', stroke: 'rgba(0,130,255,0.2)', 'stroke-width': 1 }));
+    const dots = el('pattern', { id: 'paper-dots', width: DOT_STEP, height: DOT_STEP, patternUnits: 'userSpaceOnUse' });
+    dots.appendChild(el('circle', { cx: DOT_STEP / 2, cy: DOT_STEP / 2, r: 1, fill: line }));
+    defs.append(ruled, grid, dots);
+  }
+  function drawPaper(layer) {
+    const paper = state.paper;
+    if (state.layout === 'pages') {
+      for (let i = 0; i < state.pageCount; i++) {
+        const s = sheetAt(i);
+        layer.appendChild(el('rect', { class: 'sheet', x: s.x, y: s.y, width: s.width, height: s.height }));
+        if (s.source) {
+          const t = el('text', { class: 'pdf-label', x: s.x + 16, y: s.y + 28 });
+          t.textContent = label('pdfPage', 'PDF page') + ' ' + (s.source.page + 1);
+          layer.appendChild(t);
+          continue;
+        }
+        if (paper === 'blank') continue;
+        if (paper === 'ruled') {
+          const top = s.y + RULED_HEADER, bottom = s.y + s.height - RULED_FOOTER;
+          let d = '';
+          for (let y = top; y <= bottom; y += RULED_STEP) d += `M${s.x} ${y.toFixed(1)}H${s.x + s.width}`;
+          layer.appendChild(el('path', { d, stroke: state.dark ? 'rgba(230,230,230,0.16)' : 'rgba(28,28,30,0.16)', 'stroke-width': 1, fill: 'none' }));
+        } else {
+          layer.appendChild(el('rect', { x: s.x + 0.5, y: s.y + 0.5, width: s.width - 1, height: s.height - 1, fill: `url(#paper-${paper})` }));
+        }
+      }
+    } else if (paper !== 'blank') {
+      const w = state.world;
+      layer.appendChild(el('rect', { x: w.minX, y: w.minY, width: w.maxX - w.minX, height: w.maxY - w.minY,
+        fill: paper === 'ruled' ? 'url(#paper-ruled)' : `url(#paper-${paper})` }));
+    }
+  }
+  function strokeElement(entry) {
+    const s = entry.stroke;
+    const path = el('path', { d: entry.d || (entry.d = outline(s)), fill: inkColor(s.color) });
+    if (s.tool === 'highlighter') path.setAttribute('fill-opacity', HIGHLIGHTER_ALPHA);
+    path.dataset.id = entry.id;
+    return path;
+  }
+  function applySize() {
+    const w = state.world, sc = state.scale;
+    const width = Math.round((w.maxX - w.minX) * sc), height = Math.round((w.maxY - w.minY) * sc);
+    surface.setAttribute('width', width);
+    surface.setAttribute('height', height);
+    stage.style.width = width + 'px';
+    stage.style.height = height + 'px';
+    overlay.style.width = (w.maxX - w.minX) + 'px';
+    overlay.style.transform = `scale(${sc})`;
+  }
+  function render() {
+    computeWorld();
+    const w = state.world;
+    surface.setAttribute('viewBox', `${w.minX} ${w.minY} ${w.maxX - w.minX} ${w.maxY - w.minY}`);
+    applySize();
+    surface.textContent = '';
+    overlay.textContent = '';
+    const defs = el('defs'); paperDefs(defs); surface.appendChild(defs);
+    const paperLayer = el('g'); drawPaper(paperLayer); surface.appendChild(paperLayer);
+    // Trilium draws images under the ink and text boxes over it, whatever their order.
+    const images = el('g'), ink = el('g', { id: 'ink' }), texts = el('g');
+    for (const entry of liveObjects()) {
+      if (entry.kind === 'image') {
+        const o = entry.json, m = IMAGE_URL.exec(o.url || '');
+        if (!m) continue;
+        const img = el('image', { x: o.x, y: o.y, width: o.w, height: o.h, preserveAspectRatio: 'none' });
+        img.setAttribute('href', `trinote-img://attachments/${m[1]}`);
+        images.appendChild(img);
+      } else if (entry.kind === 'stroke') {
+        ink.appendChild(strokeElement(entry));
+      } else if (entry.kind === 'text') {
+        const o = entry.json;
+        const div = document.createElement('div');
+        div.className = 'textbox';
+        div.style.left = (o.x - w.minX) + 'px';
+        div.style.top = (o.y - w.minY) + 'px';
+        div.style.width = o.w + 'px';
+        if (Number.isFinite(o.s)) div.style.fontSize = o.s + 'px';
+        div.innerHTML = sanitize(o.html);
+        renderMath(div);
+        overlay.appendChild(div);
+      } else if (entry.kind === 'note') {
+        const o = entry.json;
+        texts.appendChild(el('rect', { class: 'notebox', x: o.x, y: o.y, width: o.w, height: o.h, rx: 8 }));
+        const t = el('text', { class: 'notebox-label', x: o.x + 10, y: o.y + 22 });
+        t.textContent = label('noteBox', 'Note');
+        texts.appendChild(t);
+      }
+    }
+    surface.append(images, ink, texts);
+    state.inkLayer = ink;
+    updateBar();
+  }
+
+  // --- Reading and writing the document ---
+  function load(json, options) {
+    options = options || {};
+    state.readOnly = !!options.readOnly;
+    state.dark = !!options.dark;
+    state.labels = options.labels || {};
+    document.documentElement.classList.toggle('dark', state.dark);
+    let raw = {};
+    try { raw = json ? JSON.parse(json) : {}; } catch (e) { raw = {}; }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
+    const version = Number.isFinite(raw.version) ? raw.version : FORMAT_VERSION;
+    // A later version was saved by a newer Trilium: what a save here would lose is unknown.
+    state.tooNew = version > FORMAT_VERSION;
+    if (state.tooNew) state.readOnly = true;
+    state.raw = raw;
+    state.paper = ['ruled', 'grid', 'dots', 'blank'].includes(raw.paper) ? raw.paper : 'ruled';
+    state.layout = raw.layout === 'infinite' ? 'infinite' : 'pages';
+    const pdfs = Array.isArray(raw.pdfs) ? raw.pdfs : [];
+    state.sheetSpecs = [];
+    if (Array.isArray(raw.sheets)) {
+      for (const s of raw.sheets) {
+        if (!Array.isArray(s) || !Number.isFinite(s[0]) || !Number.isFinite(s[1]) || s[0] < 16 || s[1] < 16) break;
+        const url = Number.isInteger(s[2]) ? pdfs[s[2]] : undefined;
+        state.sheetSpecs.push({ width: s[0], height: s[1], ...(typeof url === 'string' && PDF_URL.test(url) && Number.isInteger(s[3]) ? { source: { url, page: s[3] } } : {}) });
+      }
+    }
+    state.objects = [];
+    const objects = Array.isArray(raw.objects) ? raw.objects : [];
+    objects.forEach((o, order) => {
+      const entry = { json: o, kind: 'other', order };
+      if (o && typeof o === 'object' && !Array.isArray(o)) {
+        entry.id = typeof o.id === 'string' && o.id ? o.id : null;
+        if (o.o === undefined) {
+          const stroke = strokeFromJSON(o);
+          if (stroke) {
+            entry.kind = 'stroke'; entry.stroke = stroke; entry.group = typeof o.g === 'string' ? o.g : null;
+            entry.id = entry.id || ('s' + (order + 1));
+            entry.bounds = boundsOf(stroke.points, stroke.size);
+          }
+        } else if (o.o === 'image' && [o.x, o.y, o.w, o.h].every(Number.isFinite)) {
+          entry.kind = 'image'; entry.bounds = { minX: o.x, minY: o.y, maxX: o.x + o.w, maxY: o.y + o.h };
+        } else if (o.o === 'text' && [o.x, o.y, o.w].every(Number.isFinite)) {
+          entry.kind = 'text'; entry.bounds = { minX: o.x, minY: o.y, maxX: o.x + o.w, maxY: o.y + 40 };
+        } else if (o.o === 'note' && [o.x, o.y, o.w, o.h].every(Number.isFinite)) {
+          entry.kind = 'note'; entry.bounds = { minX: o.x, minY: o.y, maxX: o.x + o.w, maxY: o.y + o.h };
+        }
+      }
+      state.objects.push(entry);
+    });
+    state.removed = new Set(); state.added = []; state.undo = []; state.redo = [];
+    state.changed = false;
+    state.loaded = true;
+    fitWidth();
+    render();
+    if (state.tooNew) showNotice(label('tooNew', 'This note was saved by a newer Trilium and can only be viewed here.'));
+    post('handwritingReady', JSON.stringify({ readOnly: state.readOnly }));
+  }
+
+  /** The document with the erased strokes dropped and the new ones appended; '' before a load. */
+  function getData() {
+    if (!state.loaded) return '';
+    // A note shown read-only (a newer format, or not being edited) is never rewritten.
+    if ((state.readOnly || !state.changed) && state.sourceJSON !== undefined) return state.sourceJSON;
+    const kept = [];
+    for (const entry of state.objects) {
+      if (entry.kind === 'stroke' && (state.removed.has(entry.id) || (entry.group && state.removed.has(entry.group)))) continue;
+      kept.push(JSON.stringify(entry.json));
+    }
+    for (const entry of state.added) kept.push(JSON.stringify(entry.json));
+    const fields = {};
+    for (const key of Object.keys(state.raw)) if (key !== 'objects') fields[key] = state.raw[key];
+    if (fields.version === undefined) fields.version = FORMAT_VERSION;
+    if (fields.paper === undefined) fields.paper = state.paper;
+    if (fields.layout === undefined) fields.layout = state.layout;
+    const head = JSON.stringify(fields);
+    return `${head.slice(0, -1)}${head.length > 2 ? ',' : ''}"objects":[${kept.join(',')}]}`;
+  }
+
+  function randomId() {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const bytes = crypto.getRandomValues(new Uint8Array(10));
+    return Array.from(bytes, b => chars[b % chars.length]).join('');
+  }
+
+  // --- Input ---
+  let live = null;   // { entry, pointerId, points: [] }
+  let erasing = null;
+  function worldPoint(e) {
+    const r = surface.getBoundingClientRect(), w = state.world, sc = state.scale;
+    return [(e.clientX - r.left) / sc + w.minX, (e.clientY - r.top) / sc + w.minY];
+  }
+  function canDraw(e) {
+    if (state.readOnly) return false;
+    if (e.pointerType === 'pen') return true;
+    return state.fingerDraws && (e.pointerType === 'touch' || e.pointerType === 'mouse');
+  }
+  function startStroke(e) {
+    const [x, y] = worldPoint(e);
+    const pen = e.pointerType === 'pen';
+    const pressure = pen && e.pressure > 0 ? e.pressure : 0.5;
+    const tool = state.tool;
+    const size = tool === 'highlighter' ? Math.min(MAX_STROKE_SIZE, state.size * HIGHLIGHTER_WIDTH_FACTOR) : state.size;
+    const stroke = { tool, color: state.color, size, simulate: !pen, points: [x, y, pressure] };
+    const entry = { kind: 'stroke', id: randomId(), stroke, at: Date.now() };
+    live = { entry, pointerId: e.pointerId, path: strokeElement(entry) };
+    state.inkLayer.appendChild(live.path);
+  }
+  function extendStroke(e) {
+    const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+    for (const ev of (events.length ? events : [e])) {
+      const [x, y] = worldPoint(ev);
+      const pen = ev.pointerType === 'pen';
+      live.entry.stroke.points.push(x, y, pen && ev.pressure > 0 ? ev.pressure : 0.5);
+    }
+    live.path.setAttribute('d', outline(live.entry.stroke));
+  }
+  function finishStroke() {
+    const { entry } = live; live = null;
+    const s = entry.stroke;
+    entry.d = outline(s);
+    entry.bounds = boundsOf(s.points, s.size);
+    entry.json = {
+      id: entry.id, at: entry.at,
+      ...(s.tool === 'highlighter' ? { t: 'h' } : {}),
+      ...(s.color !== AUTO ? { c: s.color } : {}),
+      w: Math.round(s.size * 100) / 100,
+      ...(s.simulate ? { s: 1 } : {}),
+      p: encodePoints(s.points),
+    };
+    state.added.push(entry);
+    pushUndo({ type: 'add', entry });
+    afterChange();
+  }
+  function eraseAt(e) {
+    const [x, y] = worldPoint(e);
+    const reach = 8 / Math.max(0.25, state.scale);
+    const hit = [];
+    for (const entry of liveObjects()) {
+      if (entry.kind !== 'stroke') continue;
+      const b = entry.bounds;
+      if (x < b.minX - reach || x > b.maxX + reach || y < b.minY - reach || y > b.maxY + reach) continue;
+      const pts = entry.stroke.points, r = reach + entry.stroke.size / 2;
+      for (let i = 0; i + 2 < pts.length; i += 3) {
+        const ax = pts[i], ay = pts[i + 1];
+        const bx = i + 5 < pts.length ? pts[i + 3] : ax, by = i + 5 < pts.length ? pts[i + 4] : ay;
+        if (segmentDistance(x, y, ax, ay, bx, by) <= r) { hit.push(entry); break; }
+      }
+    }
+    for (const entry of hit) {
+      if (state.added.includes(entry)) {
+        state.added = state.added.filter(a => a !== entry);
+        erasing.ops.push({ type: 'unadd', entry });
+      } else {
+        const key = entry.group || entry.id;
+        if (!state.removed.has(key)) { state.removed.add(key); erasing.ops.push({ type: 'remove', key }); }
+      }
+      const node = state.inkLayer.querySelector(`[data-id="${CSS.escape(entry.id)}"]`);
+      if (node) node.remove();
+    }
+  }
+  function segmentDistance(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+    let t = len ? ((px - ax) * dx + (py - ay) * dy) / len : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  }
+  function pushUndo(op) { state.undo.push(op); state.redo = []; }
+  function applyOp(op, reverse) {
+    if (op.type === 'add') {
+      if (reverse) state.added = state.added.filter(a => a !== op.entry); else state.added.push(op.entry);
+    } else if (op.type === 'erase') {
+      const ops = reverse ? op.ops.slice().reverse() : op.ops;
+      for (const sub of ops) {
+        if (sub.type === 'remove') { if (reverse) state.removed.delete(sub.key); else state.removed.add(sub.key); }
+        else if (sub.type === 'unadd') { if (reverse) state.added.push(sub.entry); else state.added = state.added.filter(a => a !== sub.entry); }
+      }
+    }
+  }
+  function undo() { const op = state.undo.pop(); if (!op) return; applyOp(op, true); state.redo.push(op); afterChange(true); }
+  function redo() { const op = state.redo.pop(); if (!op) return; applyOp(op, false); state.undo.push(op); afterChange(true); }
+  function afterChange(rerender) {
+    state.changed = true;
+    const before = JSON.stringify(state.world);
+    computeWorld();
+    if (rerender || JSON.stringify(state.world) !== before) render(); else updateBar();
+    post('handwritingChanged');
+  }
+
+  scroller.addEventListener('pointerdown', (e) => {
+    if (!state.loaded || !canDraw(e)) return;
+    e.preventDefault();
+    scroller.setPointerCapture(e.pointerId);
+    if (state.tool === 'eraser' || (e.pointerType === 'pen' && (e.buttons & 32))) {
+      erasing = { pointerId: e.pointerId, ops: [] };
+      eraseAt(e);
+    } else {
+      startStroke(e);
+    }
+  });
+  scroller.addEventListener('pointermove', (e) => {
+    if (live && e.pointerId === live.pointerId) { e.preventDefault(); extendStroke(e); }
+    else if (erasing && e.pointerId === erasing.pointerId) { e.preventDefault(); eraseAt(e); }
+  });
+  function endPointer(e) {
+    if (live && e.pointerId === live.pointerId) {
+      if (live.entry.stroke.points.length >= 3) finishStroke(); else live = null;
+    } else if (erasing && e.pointerId === erasing.pointerId) {
+      if (erasing.ops.length) { pushUndo({ type: 'erase', ops: erasing.ops }); afterChange(true); }
+      erasing = null;
+    }
+  }
+  scroller.addEventListener('pointerup', endPointer);
+  scroller.addEventListener('pointercancel', endPointer);
+  // The pencil must not scroll the page: WebKit marks its touches as `stylus`.
+  scroller.addEventListener('touchstart', (e) => {
+    if (state.readOnly) return;
+    for (const t of Array.from(e.changedTouches)) {
+      if (t.touchType === 'stylus' || (state.fingerDraws && e.touches.length === 1)) { e.preventDefault(); return; }
+    }
+  }, { passive: false });
+  scroller.addEventListener('touchmove', (e) => {
+    if (live || erasing) e.preventDefault();
+  }, { passive: false });
+
+  // --- Zoom (pinch on iOS arrives as WebKit gesture events) ---
+  let pinchStart = null;
+  function setScale(scale, anchorX, anchorY) {
+    const next = Math.max(0.25, Math.min(6, scale));
+    const r = surface.getBoundingClientRect();
+    const ax = anchorX ?? window.innerWidth / 2, ay = anchorY ?? window.innerHeight / 2;
+    const wx = (ax - r.left) / state.scale, wy = (ay - r.top) / state.scale;
+    state.scale = next;
+    applySize();
+    const r2 = surface.getBoundingClientRect();
+    scroller.scrollLeft += (r2.left + wx * next) - ax;
+    scroller.scrollTop += (r2.top + wy * next) - ay;
+  }
+  function fitWidth() {
+    computeWorld();
+    const w = state.world;
+    const width = state.layout === 'pages' ? PAGE_WIDTH + 2 * PAGE_GAP : (w.maxX - w.minX) - 2 * INFINITE_MARGIN + 64;
+    state.scale = Math.max(0.25, Math.min(3, (window.innerWidth || 390) / Math.max(200, width)));
+  }
+  document.addEventListener('gesturestart', (e) => { e.preventDefault(); pinchStart = state.scale; });
+  document.addEventListener('gesturechange', (e) => { e.preventDefault(); if (pinchStart) setScale(pinchStart * e.scale, e.clientX, e.clientY); });
+  document.addEventListener('gestureend', (e) => { e.preventDefault(); pinchStart = null; });
+
+  // --- Toolbar ---
+  const ICONS = {
+    pen: '<svg viewBox="0 0 24 24"><path d="M4 20l4-1 11-11-3-3L5 16l-1 4z"/><path d="M14 6l3 3"/></svg>',
+    highlighter: '<svg viewBox="0 0 24 24"><path d="M9 14l-3 3v3h3l3-3"/><path d="M9 14l6-9 4 4-9 6z"/><path d="M4 21h8"/></svg>',
+    eraser: '<svg viewBox="0 0 24 24"><path d="M7 21h12"/><path d="M5 15l9-9 5 5-8 8H8z"/><path d="M10 10l5 5"/></svg>',
+    undo: '<svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 010 10h-3"/></svg>',
+    redo: '<svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 000 10h3"/></svg>',
+    finger: '<svg viewBox="0 0 24 24"><path d="M9 11V5a1.5 1.5 0 013 0v5"/><path d="M12 10V8.5a1.5 1.5 0 013 0V11"/><path d="M15 10.5a1.5 1.5 0 013 0V15a6 6 0 01-6 6h-1a6 6 0 01-5-2.7L4 15a1.5 1.5 0 012.5-1.7L9 16"/></svg>',
+    fit: '<svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
+  };
+  const COLORS = [AUTO, '#e03131', '#1971c2', '#2f9e44', '#f08c00', '#7048e8'];
+  const SIZES = [1.5, 3, 6];
+  function button(name, title, html, onClick, on) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.title = title; b.setAttribute('aria-label', title); b.innerHTML = html;
+    b.dataset.name = name;
+    if (on) b.classList.add('on');
+    b.addEventListener('click', (e) => { e.preventDefault(); onClick(); });
+    return b;
+  }
+  function sep() { const s = document.createElement('span'); s.className = 'sep'; return s; }
+  function updateBar() {
+    document.body.classList.toggle('editing', !state.readOnly);
+    if (state.readOnly) { bar.hidden = true; return; }
+    bar.hidden = false;
+    bar.textContent = '';
+    for (const tool of ['pen', 'highlighter', 'eraser']) {
+      bar.appendChild(button(tool, label(tool, tool), ICONS[tool], () => { state.tool = tool; updateBar(); post('handwritingTool', tool); }, state.tool === tool));
+    }
+    bar.appendChild(sep());
+    for (const color of COLORS) {
+      const swatch = `<span class="swatch" style="background:${color === AUTO ? 'var(--text)' : inkColor(color)}"></span>`;
+      bar.appendChild(button('color', color === AUTO ? label('autoColor', 'Text color') : color, swatch,
+        () => { state.color = color; if (state.tool === 'eraser') state.tool = 'pen'; updateBar(); }, state.color === color));
+    }
+    bar.appendChild(sep());
+    SIZES.forEach((size, i) => {
+      const dot = `<span class="size-dot" style="width:${4 + i * 4}px;height:${4 + i * 4}px"></span>`;
+      bar.appendChild(button('size', label(['thin', 'medium', 'thick'][i], ['Thin', 'Medium', 'Thick'][i]), dot,
+        () => { state.size = size; updateBar(); }, state.size === size));
+    });
+    bar.appendChild(sep());
+    const u = button('undo', label('undo', 'Undo'), ICONS.undo, undo); u.disabled = !state.undo.length; bar.appendChild(u);
+    const r = button('redo', label('redo', 'Redo'), ICONS.redo, redo); r.disabled = !state.redo.length; bar.appendChild(r);
+    bar.appendChild(sep());
+    bar.appendChild(button('finger', label('fingerDraws', 'Draw with finger'), ICONS.finger, () => {
+      state.fingerDraws = !state.fingerDraws;
+      scroller.classList.toggle('drawing-with-finger', state.fingerDraws);
+      updateBar();
+    }, state.fingerDraws));
+    bar.appendChild(button('fit', label('fitWidth', 'Fit width'), ICONS.fit, () => { fitWidth(); render(); }));
+  }
+  function showNotice(text) { notice.textContent = text; notice.style.display = 'block'; }
+
+  // --- Export: the first page, or all of an unbounded canvas, as Trilium's `handwriting-export.svg` ---
+  function exportSVG() {
+    if (!state.loaded) return '';
+    const items = liveObjects().filter(e => e.kind === 'stroke');
+    let area;
+    if (state.layout === 'pages') { const s = sheetAt(0); area = { minX: s.x, minY: s.y, maxX: s.x + s.width, maxY: s.y + s.height }; }
+    else {
+      const b = contentBounds();
+      if (!b) return '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"></svg>';
+      area = { minX: b.minX - 16, minY: b.minY - 16, maxX: b.maxX + 16, maxY: b.maxY + 16 };
+    }
+    const w = area.maxX - area.minX, h = area.maxY - area.minY;
+    const scale = Math.min(600 / w, Math.round(600 * PAGE_HEIGHT / PAGE_WIDTH) / h, 1);
+    const W = Math.max(1, Math.round(w * scale)), H = Math.max(1, Math.round(h * scale));
+    const paths = items.map((entry) => {
+      const s = entry.stroke;
+      const fill = s.color === AUTO ? '#000' : s.color;
+      const op = s.tool === 'highlighter' ? ` fill-opacity="${HIGHLIGHTER_ALPHA}"` : '';
+      // Whole world units: the picture is at most 600 pixels wide, so finer positions add bytes, not detail.
+      return `<path d="${outline(s, 0)}" fill="${fill}"${op}/>`;
+    }).join('');
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="${area.minX} ${area.minY} ${w} ${h}">`
+      + `<style>@media (prefers-color-scheme: dark) { svg { filter: invert(93%) hue-rotate(180deg); } }</style>`
+      + paths + '</svg>';
+  }
+
+  window.handwriting = {
+    load(json, options) { state.sourceJSON = json; load(json, options); },
+    getData,
+    exportSVG,
+    isChanged() { return state.changed; },
+    setTool(tool) { if (['pen', 'highlighter', 'eraser'].includes(tool)) { state.tool = tool; updateBar(); } },
+    /** Apple Pencil double tap: the eraser, or back to the tool before it. */
+    toggleEraser() {
+      if (state.readOnly) return;
+      if (state.tool === 'eraser') state.tool = state.toolBeforeEraser || 'pen';
+      else { state.toolBeforeEraser = state.tool; state.tool = 'eraser'; }
+      updateBar();
+    },
+    setDark(dark) { state.dark = !!dark; document.documentElement.classList.toggle('dark', state.dark); if (state.loaded) render(); },
+    /** For tests: draws a stroke as if a pen had. */
+    _testStroke(points, pen) {
+      const p = points.slice();
+      startStroke({ clientX: 0, clientY: 0, pointerType: pen === false ? 'touch' : 'pen', pressure: 0.5, pointerId: 1 });
+      live.entry.stroke.points = p;
+      finishStroke();
+    },
+    _testErase(x, y) {
+      const r = surface.getBoundingClientRect(), w = state.world;
+      erasing = { pointerId: 2, ops: [] };
+      eraseAt({ clientX: r.left + (x - w.minX) * state.scale, clientY: r.top + (y - w.minY) * state.scale });
+      if (erasing.ops.length) { pushUndo({ type: 'erase', ops: erasing.ops }); afterChange(true); }
+      erasing = null;
+    },
+    undo, redo,
+    _state: state,
+  };
+  window.addEventListener('resize', () => { if (state.loaded && !live) { fitWidth(); render(); } });
+  post('handwritingPageReady');
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+.DS_Store
+.derivedData/
+local_notes
+**/*.xcodeproj
+**/*.xcworkspace
+*.xcodeproj
+*.xcworkspace
+**/*.xcuserdata
+**/*.xctestplan
+**/*.xctestrun
+.env
+.env.local
+.env.development
+.env.production
+.env.test
+.env.test.local
+.env.test.production
+.env.test.development
+.env.test.local
+.env.test.production
+.env.test.development
+# Local build output and scratch (cleanup 2026-12-04)
+/build/
+/startup-metrics.log
+/tri-clipper/
